@@ -91,6 +91,9 @@ struct McpState {
     /// while the original compile is still running — joins the detached task
     /// instead of paying for a second compile that saves a duplicate plan.
     compiles: InFlightCompiles,
+    /// Cancel signals for runs this server is executing, so `abort_run` can
+    /// stop them (see [`AbortableRun`]).
+    runs: McpRunCancellations,
 }
 
 /// Latest published outcome of a detached compile: `None` while in flight,
@@ -102,6 +105,10 @@ type CompileOutcome = Option<Result<Value, String>>;
 /// keeps the watch channel alive even after every requesting client has
 /// disconnected, and lets an identical retry join the running work.
 type InFlightCompiles = Arc<Mutex<HashMap<String, tokio::sync::watch::Receiver<CompileOutcome>>>>;
+
+/// Cancel signals for runs this MCP server is executing, keyed by run id.
+/// `None` marks a run whose cancellation was already requested.
+type McpRunCancellations = Arc<Mutex<HashMap<String, Option<tokio::sync::oneshot::Sender<()>>>>>;
 
 // JSON-RPC 2.0 error codes (rather than collapsing everything onto the
 // implementation-defined `-32000`).
@@ -377,6 +384,7 @@ pub fn spawn_with_activities(
                         paths,
                         activities,
                         compiles: Arc::default(),
+                        runs: Arc::default(),
                     }));
 
                 let _ = status_tx.send(ServerStatus::Running {
@@ -578,6 +586,7 @@ async fn call_tool(state: &McpState, params: ToolCallParams) -> Result<Value, Js
         "inspect_run" => "inspect_run",
         "repair_run" => "repair_run",
         "resume_run" => "resume_run",
+        "abort_run" => "abort_run",
         "list_patches" => "list_patches",
         "apply_patch" => "apply_patch",
         "reject_patch" => "reject_patch",
@@ -589,7 +598,7 @@ async fn call_tool(state: &McpState, params: ToolCallParams) -> Result<Value, Js
     };
     let requested_run_id = matches!(
         tool_kind,
-        "execute_plan" | "inspect_run" | "repair_run" | "resume_run"
+        "execute_plan" | "inspect_run" | "repair_run" | "resume_run" | "abort_run"
     )
     .then(|| params.arguments.get("run_id")?.as_str().map(str::to_owned))
     .flatten();
@@ -598,7 +607,10 @@ async fn call_tool(state: &McpState, params: ToolCallParams) -> Result<Value, Js
     let result: anyhow::Result<Value> = async {
         let readonly = tool_kind.starts_with("list_")
             || matches!(tool_kind, "show_plan" | "inspect_run" | "export_plan");
-        let _work = if readonly {
+        // Aborting only ends work, and a stuck run is exactly what keeps a
+        // pending update waiting, so it must stay possible during one.
+        let ends_work = tool_kind == "abort_run";
+        let _work = if readonly || ends_work {
             None
         } else {
             Some(super::update_gate::admit(&state.paths.data_dir).map_err(anyhow::Error::msg)?)
@@ -615,6 +627,7 @@ async fn call_tool(state: &McpState, params: ToolCallParams) -> Result<Value, Js
             "inspect_run" => inspect_run(state, args(params.arguments)?)?,
             "repair_run" => repair_run(state, args(params.arguments)?).await?,
             "resume_run" => resume_run(state, args(params.arguments)?).await?,
+            "abort_run" => abort_run(state, args(params.arguments)?)?,
             "list_patches" => list_patches(state, list_args(params.arguments)?)?,
             "apply_patch" => apply_patch(state, args(params.arguments)?)?,
             "reject_patch" => reject_patch(state, args(params.arguments)?)?,
@@ -993,6 +1006,71 @@ async fn await_detached(
     outcome.map_err(|message| anyhow::anyhow!(message))
 }
 
+/// Run executor work in a task detached from the HTTP request lifetime.
+///
+/// axum drops the handler future when the MCP client disconnects (typically
+/// its own tool-call timeout firing before a long step finishes). Awaiting the
+/// executor inline dropped it mid-step: the child process died and the run
+/// stayed `running` on disk with nothing executing it (issue #42). The spawned
+/// task always runs to completion and persists the outcome, so a client that
+/// gave up finds the finished run via `list_runs`/`inspect_run`.
+async fn await_detached_run(
+    operation: &'static str,
+    work: impl std::future::Future<Output = anyhow::Result<Value>> + Send + 'static,
+) -> anyhow::Result<Value> {
+    let worker = tokio::spawn(async move {
+        let started = std::time::Instant::now();
+        let result = work.await;
+        let duration_ms = started.elapsed().as_millis() as u64;
+        match &result {
+            Ok(_) => tracing::info!(
+                operation,
+                duration_ms,
+                outcome = "success",
+                "detached run request finished"
+            ),
+            Err(error) => tracing::warn!(
+                operation,
+                duration_ms,
+                outcome = "failure",
+                error = %format!("{error:#}"),
+                "detached run request failed"
+            ),
+        }
+        result
+    });
+    let mut guard = DetachedRunGuard {
+        operation,
+        completed: false,
+    };
+    let result = worker.await.map_err(|error| {
+        anyhow::anyhow!("detached {operation} task ended before reporting an outcome: {error}")
+    })?;
+    guard.completed = true;
+    result
+}
+
+/// Logs when the MCP client stops waiting for a detached run, so the
+/// disconnect is visible next to the run's own outcome in the logs.
+struct DetachedRunGuard {
+    operation: &'static str,
+    completed: bool,
+}
+
+impl Drop for DetachedRunGuard {
+    fn drop(&mut self) {
+        if !self.completed {
+            tracing::warn!(
+                operation = self.operation,
+                triggered_by = "mcp_client",
+                "MCP client disconnected during {}; the run continues detached and \
+                 its outcome will appear in list_runs",
+                self.operation
+            );
+        }
+    }
+}
+
 /// Consent-gated usage tally attributed to the MCP surface (see
 /// `crate::telemetry::usage`); the desktop engine tallies its own side.
 fn count_usage(state: &McpState, action: crate::telemetry::usage::Action) {
@@ -1285,65 +1363,78 @@ async fn execute_plan(state: &McpState, args: ExecuteArgs) -> anyhow::Result<Val
         source: Some(crate::storage::runs::RunSource::Mcp),
     };
 
-    let mut progress = Vec::new();
-    let mut elicitation = None;
-    let mut response_error = None;
-    let execution = async move {
-        match checkpoint {
-            Some(run) => executor::resume(plan, config, run).await,
-            None => executor::execute(plan, config).await,
-        }
-    };
-    tokio::pin!(execution);
+    let task_state = state.clone();
+    let human_responses = args.human_responses;
+    await_detached_run("execute_plan", async move {
+        let mut progress = Vec::new();
+        let mut elicitation = None;
+        let mut response_error = None;
+        let (mut abortable, mut cancel_rx) = AbortableRun::new(&task_state.runs);
+        let mut execution = Box::pin(async move {
+            match checkpoint {
+                Some(run) => executor::resume(plan, config, run).await,
+                None => executor::execute(plan, config).await,
+            }
+        });
 
-    let run = loop {
-        tokio::select! {
-            result = &mut execution => break result?,
-            Some(event) = progress_rx.recv() => progress.push(progress_json(&event)),
-            Some(request) = human_rx.recv() => {
-                if let Some(value) = args.human_responses.get(&request.step_id) {
-                    match decision_for_value(&request, value) {
-                        Ok(decision) => {
-                            let _ = request.respond.send(decision);
+        let outcome = loop {
+            tokio::select! {
+                result = &mut execution => break Some(result?),
+                Ok(()) = &mut cancel_rx => break None,
+                Some(event) = progress_rx.recv() => {
+                    abortable.announce(&event.run_id);
+                    progress.push(progress_json(&event));
+                }
+                Some(request) = human_rx.recv() => {
+                    if let Some(value) = human_responses.get(&request.step_id) {
+                        match decision_for_value(&request, value) {
+                            Ok(decision) => {
+                                let _ = request.respond.send(decision);
+                            }
+                            Err(error) => {
+                                response_error = Some(error);
+                                elicitation = Some(elicitation_for_request(&request));
+                                drop(request.respond);
+                            }
                         }
-                        Err(error) => {
-                            response_error = Some(error);
-                            elicitation = Some(elicitation_for_request(&request));
-                            drop(request.respond);
-                        }
+                    } else {
+                        elicitation = Some(elicitation_for_request(&request));
+                        drop(request.respond);
                     }
-                } else {
-                    elicitation = Some(elicitation_for_request(&request));
-                    drop(request.respond);
                 }
             }
+        };
+        drop(execution);
+        drop(lifecycle);
+        let Some(run) = outcome else {
+            return finish_aborted_run(&storage, &abortable, progress);
+        };
+
+        if let Some(error) = response_error {
+            return Err(error);
         }
-    };
-    drop(lifecycle);
 
-    if let Some(error) = response_error {
-        return Err(error);
-    }
+        while let Ok(event) = progress_rx.try_recv() {
+            progress.push(progress_json(&event));
+        }
 
-    while let Ok(event) = progress_rx.try_recv() {
-        progress.push(progress_json(&event));
-    }
+        if matches!(run.status, executor::RunStatus::WaitingForHuman { .. }) {
+            return Ok(json!({
+                "status": "elicitation_required",
+                "message": "Provide an answer in execute_plan.human_responses keyed by step_id and call execute_plan again with this run_id.",
+                "run_id": run.id,
+                "run": run,
+                "elicitation": elicitation.ok_or_else(|| anyhow::anyhow!(
+                    "executor paused without returning an elicitation"
+                ))?,
+                "progress": progress
+            }));
+        }
 
-    if matches!(run.status, executor::RunStatus::WaitingForHuman { .. }) {
-        return Ok(json!({
-            "status": "elicitation_required",
-            "message": "Provide an answer in execute_plan.human_responses keyed by step_id and call execute_plan again with this run_id.",
-            "run_id": run.id,
-            "run": run,
-            "elicitation": elicitation.ok_or_else(|| anyhow::anyhow!(
-                "executor paused without returning an elicitation"
-            ))?,
-            "progress": progress
-        }));
-    }
-
-    count_run_outcome(state, &run.status, false);
-    Ok(json!({ "run": run, "progress": progress }))
+        count_run_outcome(&task_state, &run.status, false);
+        Ok(json!({ "run": run, "progress": progress }))
+    })
+    .await
 }
 
 /// The wire shape of one progress event in `execute_plan`/`resume_run`
@@ -1542,7 +1633,7 @@ fn reject_patch(state: &McpState, args: RejectPatchArgs) -> anyhow::Result<Value
 /// while resuming surfaces the same `elicitation_required` shape.
 async fn resume_run(state: &McpState, args: ResumeRunArgs) -> anyhow::Result<Value> {
     let storage = Arc::new(storage(state)?);
-    let (run, _lifecycle) = engine::load_run_for_execution(&storage, &args.run_id)?;
+    let (run, lifecycle) = engine::load_run_for_execution(&storage, &args.run_id)?;
     if !run.status.is_failed() {
         anyhow::bail!("run '{}' has not failed (status: {})", run.id, run.status);
     }
@@ -1571,42 +1662,167 @@ async fn resume_run(state: &McpState, args: ResumeRunArgs) -> anyhow::Result<Val
         source: None,
     };
 
-    let mut progress = Vec::new();
-    let mut elicitation = None;
-    let execution = executor::resume_from_repair(plan, config, run, args.inputs, resume_mode);
-    tokio::pin!(execution);
+    let task_state = state.clone();
+    await_detached_run("resume_run", async move {
+        let mut progress = Vec::new();
+        let mut elicitation = None;
+        let (mut abortable, mut cancel_rx) = AbortableRun::new(&task_state.runs);
+        let mut execution = Box::pin(executor::resume_from_repair(
+            plan,
+            config,
+            run,
+            args.inputs,
+            resume_mode,
+        ));
 
-    let run = loop {
-        tokio::select! {
-            result = &mut execution => break result?,
-            Some(event) = progress_rx.recv() => progress.push(progress_json(&event)),
-            Some(request) = human_rx.recv() => {
-                elicitation = Some(elicitation_for_request(&request));
-                drop(request.respond);
+        let outcome = loop {
+            tokio::select! {
+                result = &mut execution => break Some(result?),
+                Ok(()) = &mut cancel_rx => break None,
+                Some(event) = progress_rx.recv() => {
+                    abortable.announce(&event.run_id);
+                    progress.push(progress_json(&event));
+                }
+                Some(request) = human_rx.recv() => {
+                    elicitation = Some(elicitation_for_request(&request));
+                    drop(request.respond);
+                }
             }
+        };
+        drop(execution);
+        drop(lifecycle);
+        let Some(run) = outcome else {
+            return finish_aborted_run(&storage, &abortable, progress);
+        };
+
+        while let Ok(event) = progress_rx.try_recv() {
+            progress.push(progress_json(&event));
         }
+
+        if matches!(run.status, executor::RunStatus::WaitingForHuman { .. }) {
+            return Ok(json!({
+                "status": "elicitation_required",
+                "message": "This run now needs a human answer; use execute_plan with this run_id and human_responses to continue it.",
+                "run_id": run.id,
+                "run": run,
+                "elicitation": elicitation.ok_or_else(|| anyhow::anyhow!(
+                    "executor paused without returning an elicitation"
+                ))?,
+                "progress": progress
+            }));
+        }
+
+        // `resume_run` only exists for repaired runs, so success here is healed.
+        count_run_outcome(&task_state, &run.status, true);
+        Ok(json!({ "run": run, "progress": progress }))
+    })
+    .await
+}
+
+/// Makes a run this server executes stoppable through `abort_run` once the
+/// executor has announced its id, and forgets it when the execution ends,
+/// however it ends (finished, failed, aborted, or the task panicked).
+struct AbortableRun {
+    registry: McpRunCancellations,
+    cancel: Option<tokio::sync::oneshot::Sender<()>>,
+    run_id: Option<String>,
+}
+
+impl AbortableRun {
+    fn new(registry: &McpRunCancellations) -> (Self, tokio::sync::oneshot::Receiver<()>) {
+        let (cancel, cancel_rx) = tokio::sync::oneshot::channel();
+        let run = Self {
+            registry: registry.clone(),
+            cancel: Some(cancel),
+            run_id: None,
+        };
+        (run, cancel_rx)
+    }
+
+    /// Register the cancel signal under `run_id` on the first progress event.
+    fn announce(&mut self, run_id: &str) {
+        if let Some(cancel) = self.cancel.take() {
+            lock_runs(&self.registry).insert(run_id.to_owned(), Some(cancel));
+            self.run_id = Some(run_id.to_owned());
+        }
+    }
+}
+
+impl Drop for AbortableRun {
+    fn drop(&mut self) {
+        if let Some(run_id) = &self.run_id {
+            lock_runs(&self.registry).remove(run_id);
+        }
+    }
+}
+
+/// Lock the run-cancellation registry, recovering a poisoned lock for the
+/// same reason as [`lock_registry`].
+fn lock_runs(
+    registry: &McpRunCancellations,
+) -> std::sync::MutexGuard<'_, HashMap<String, Option<tokio::sync::oneshot::Sender<()>>>> {
+    registry
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Record an `abort_run` request once its executor has been dropped (which
+/// stops the step's process and releases the run's lifecycle lock).
+fn finish_aborted_run(
+    storage: &StorageRoot,
+    abortable: &AbortableRun,
+    progress: Vec<Value>,
+) -> anyhow::Result<Value> {
+    let run_id = abortable
+        .run_id
+        .as_deref()
+        .ok_or_else(|| anyhow::anyhow!("aborted a run that never announced its id"))?;
+    let run = engine::mark_run_cancelled(storage, run_id)?;
+    tracing::info!(run_id, triggered_by = "mcp_client", "MCP run aborted");
+    Ok(json!({ "status": "cancelled", "run": run, "progress": progress }))
+}
+
+/// Stop a run: signal it if this server is executing it, otherwise cancel it
+/// if nothing executes it any more (an orphan, see
+/// [`engine::cancel_if_orphaned`]). Runs held by the desktop app or the
+/// scheduler are refused, since only they can stop their own executor.
+fn abort_run(state: &McpState, args: RunRefArgs) -> anyhow::Result<Value> {
+    let signal = {
+        let mut runs = lock_runs(&state.runs);
+        runs.get_mut(&args.run_id).map(Option::take)
     };
-
-    while let Ok(event) = progress_rx.try_recv() {
-        progress.push(progress_json(&event));
+    let signalled = match signal {
+        Some(Some(cancel)) => cancel.send(()).is_ok(),
+        // A cancellation was already requested and is still in progress.
+        Some(None) => true,
+        None => false,
+    };
+    // A failed send means the executing task ended between lookup and
+    // signal: check the record below like any other run.
+    if signalled {
+        return Ok(cancel_requested(&args.run_id));
     }
 
-    if matches!(run.status, executor::RunStatus::WaitingForHuman { .. }) {
-        return Ok(json!({
-            "status": "elicitation_required",
-            "message": "This run now needs a human answer; use execute_plan with this run_id and human_responses to continue it.",
-            "run_id": run.id,
-            "run": run,
-            "elicitation": elicitation.ok_or_else(|| anyhow::anyhow!(
-                "executor paused without returning an elicitation"
-            ))?,
-            "progress": progress
-        }));
+    let storage = storage(state)?;
+    let run = storage.runs().load(&args.run_id)?;
+    match engine::cancel_if_orphaned(&storage, &run, "mcp_client")? {
+        engine::OrphanCheck::Cancelled(run) => Ok(json!({ "status": "cancelled", "run": run })),
+        engine::OrphanCheck::Live => anyhow::bail!(
+            "run '{}' is being executed by the INXM Local app or its scheduler; abort it there",
+            run.id
+        ),
+        engine::OrphanCheck::NotRunning => {
+            anyhow::bail!("run '{}' is not running (status: {})", run.id, run.status)
+        }
     }
+}
 
-    // `resume_run` only exists for repaired runs, so success here is healed.
-    count_run_outcome(state, &run.status, true);
-    Ok(json!({ "run": run, "progress": progress }))
+fn cancel_requested(run_id: &str) -> Value {
+    json!({
+        "status": "cancel_requested",
+        "run_id": run_id,
+        "message": "The run is stopping; inspect_run shows it as cancelled once its current step has been stopped."
+    })
 }
 
 fn list_patches(state: &McpState, args: ListArgs) -> anyhow::Result<Value> {
@@ -1746,7 +1962,9 @@ fn tools() -> Vec<Value> {
         ),
         tool(
             "execute_plan",
-            "Execute a plan. Human steps return elicitation_required unless human_responses supplies answers.",
+            "Execute a plan. Human steps return elicitation_required unless human_responses supplies answers. \
+             The run keeps going if this call times out; find its outcome with list_runs or inspect_run \
+             instead of calling execute_plan again, which would start a second run.",
             json!({
                 "type":"object",
                 "properties": {
@@ -1770,6 +1988,15 @@ fn tools() -> Vec<Value> {
         tool(
             "inspect_run",
             "Inspect a run with step status, timing, and outputs",
+            json!({
+                "type":"object", "properties": { "run_id": {"type":"string"} }, "required":["run_id"]
+            }),
+        ),
+        tool(
+            "abort_run",
+            "Stop a running run. Runs started over MCP stop at once; a run left running with \
+             nothing executing it (e.g. after a crash) is marked cancelled. Runs executed by \
+             the desktop app or its scheduler must be aborted there.",
             json!({
                 "type":"object", "properties": { "run_id": {"type":"string"} }, "required":["run_id"]
             }),
@@ -1974,6 +2201,7 @@ mod tests {
             paths: DataPaths::at(tmp.path().to_owned()),
             activities: ActivityRegistry::default(),
             compiles: Arc::default(),
+            runs: Arc::default(),
         });
         (tmp, state)
     }
@@ -2089,6 +2317,193 @@ mod tests {
 
         assert_eq!(completed["run"]["status"], "succeeded");
         assert!(storage.runs().lock_lifecycle(&run_id).is_ok());
+    }
+
+    /// Issue #42: axum drops the handler future when the MCP client gives up
+    /// (its tool-call timeout), which used to drop the executor mid-step and
+    /// leave the run `running` forever. The run must finish detached instead.
+    #[tokio::test]
+    async fn execute_plan_run_finishes_after_client_disconnects() {
+        let (_tmp, state) = test_state();
+        let storage = storage(&state).unwrap();
+        let plan = bash_plan("sleep 1; printf '{\"ok\":true}'");
+        storage.plans().save(&plan).unwrap();
+
+        let request = execute_plan(
+            &state,
+            ExecuteArgs {
+                plan_ref: plan.metadata.id.clone(),
+                run_id: None,
+                inputs: None,
+                human_responses: Default::default(),
+            },
+        );
+        let client_timeout = std::time::Duration::from_millis(300);
+        assert!(
+            tokio::time::timeout(client_timeout, request).await.is_err(),
+            "the step must outlive the simulated client timeout"
+        );
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        let run = loop {
+            let runs = storage.runs().list().unwrap();
+            assert_eq!(runs.len(), 1, "exactly one run must have been created");
+            let run = storage.runs().load(&runs[0].id).unwrap();
+            if run.status != executor::RunStatus::Running {
+                break run;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "run stayed running after the MCP client disconnected"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        };
+        assert_eq!(run.status, executor::RunStatus::Succeeded);
+        assert!(storage.runs().lock_lifecycle(&run.id).is_ok());
+    }
+
+    /// [`echo_plan`] with its single step replaced by a bash CODE_CALL.
+    fn bash_plan(script: &str) -> crate::plan::types::Plan {
+        let mut plan = echo_plan();
+        plan.steps[0].config =
+            crate::plan::types::StepConfig::CodeCall(crate::plan::types::CodeCallConfig {
+                language: "bash".to_owned(),
+                inline: Some(script.to_owned()),
+                file: None,
+                args: vec![],
+                stdin: None,
+                env: IndexMap::new(),
+                working_dir: None,
+                timeout_secs: None,
+            });
+        plan
+    }
+
+    /// A `running` record with a `running` step, as a dropped executor leaves it.
+    fn save_running_run(storage: &StorageRoot) -> crate::storage::runs::Run {
+        let mut run = crate::storage::runs::Run::new("plan", 1);
+        let mut step = crate::storage::runs::StepRun::new("prune");
+        step.status = crate::executor::StepRunStatus::Running;
+        run.step_runs.insert("prune".to_owned(), step);
+        storage.runs().save(&run).unwrap();
+        run
+    }
+
+    #[tokio::test]
+    async fn abort_run_stops_a_run_executing_over_mcp() {
+        let (_tmp, state) = test_state();
+        let storage = storage(&state).unwrap();
+        let plan = bash_plan("sleep 30; printf '{\"ok\":true}'");
+        storage.plans().save(&plan).unwrap();
+        let started = std::time::Instant::now();
+        let request_state = Arc::clone(&state);
+        let request = tokio::spawn(async move {
+            execute_plan(
+                &request_state,
+                ExecuteArgs {
+                    plan_ref: plan.metadata.id.clone(),
+                    run_id: None,
+                    inputs: None,
+                    human_responses: Default::default(),
+                },
+            )
+            .await
+        });
+
+        let run_id = loop {
+            if let Some(run_id) = lock_runs(&state.runs).keys().next().cloned() {
+                break run_id;
+            }
+            assert!(started.elapsed() < std::time::Duration::from_secs(10));
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        };
+        let requested = abort_run(
+            &state,
+            RunRefArgs {
+                run_id: run_id.clone(),
+            },
+        )
+        .unwrap();
+        assert_eq!(requested["status"], "cancel_requested");
+
+        let response = request.await.unwrap().unwrap();
+        assert_eq!(response["status"], "cancelled");
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+        let run = storage.runs().load(&run_id).unwrap();
+        assert_eq!(run.status, executor::RunStatus::Cancelled);
+        assert_eq!(
+            run.step_runs["echo"].status,
+            crate::executor::StepRunStatus::Cancelled
+        );
+        assert!(storage.runs().lock_lifecycle(&run_id).is_ok());
+        assert!(lock_runs(&state.runs).is_empty());
+    }
+
+    #[tokio::test]
+    async fn abort_run_cancels_an_orphaned_run() {
+        let (_tmp, state) = test_state();
+        let storage = storage(&state).unwrap();
+        let run = save_running_run(&storage);
+
+        let response = abort_run(
+            &state,
+            RunRefArgs {
+                run_id: run.id.clone(),
+            },
+        )
+        .unwrap();
+
+        assert_eq!(response["status"], "cancelled");
+        assert_eq!(
+            storage.runs().load(&run.id).unwrap().status,
+            executor::RunStatus::Cancelled
+        );
+    }
+
+    #[tokio::test]
+    async fn abort_run_refuses_a_run_held_by_another_executor() {
+        let (_tmp, state) = test_state();
+        let storage = storage(&state).unwrap();
+        let run = save_running_run(&storage);
+        let executor_lock = storage.runs().lock_lifecycle(&run.id).unwrap();
+
+        let error = abort_run(
+            &state,
+            RunRefArgs {
+                run_id: run.id.clone(),
+            },
+        )
+        .unwrap_err();
+
+        assert!(error.to_string().contains("abort it there"), "{error}");
+        assert_eq!(
+            storage.runs().load(&run.id).unwrap().status,
+            executor::RunStatus::Running
+        );
+        drop(executor_lock);
+    }
+
+    #[tokio::test]
+    async fn abort_run_refuses_a_finished_run() {
+        let (_tmp, state) = test_state();
+        let storage = storage(&state).unwrap();
+        let mut run = crate::storage::runs::Run::new("plan", 1);
+        run.status = executor::RunStatus::Succeeded;
+        storage.runs().save(&run).unwrap();
+
+        let error = abort_run(
+            &state,
+            RunRefArgs {
+                run_id: run.id.clone(),
+            },
+        )
+        .unwrap_err();
+
+        assert!(error.to_string().contains("not running"), "{error}");
+        assert_eq!(
+            storage.runs().load(&run.id).unwrap().status,
+            executor::RunStatus::Succeeded
+        );
     }
 
     /// Drive `handle_mcp` with a raw body and decode the JSON-RPC response.

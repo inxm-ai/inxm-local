@@ -23,6 +23,7 @@ The server accepts MCP JSON-RPC requests for `initialize`, `ping`, `tools/list`,
 | `inspect_run` | Inspect a run |
 | `repair_run` | Propose a repair patch or identify an external problem |
 | `resume_run` | Resume a failed run after a repair |
+| `abort_run` | Stop a running run or clean up one left running |
 | `apply_patch` | Apply a pending repair patch |
 | `reject_patch` | Reject a pending repair patch |
 | `list_patches` | List repair patches |
@@ -61,6 +62,9 @@ Call `execute_plan` with a plan reference and an input object:
 
 Missing, unknown, or incorrectly typed inputs are rejected before execution. Tool results include MCP `content` text and `structuredContent` JSON.
 
+!!! note
+    The run keeps going if the client's tool call times out or disconnects. Find the outcome with `list_runs` or `inspect_run`. Calling `execute_plan` again starts a second run. The same applies to `resume_run`.
+
 ## Resume human interaction
 
 When a plan needs an answer, the result has `status: "elicitation_required"`, a persisted `run_id`, and an `elicitation` object. Call `execute_plan` again with the same `run_id` and answers keyed by step ID:
@@ -74,6 +78,22 @@ When a plan needs an answer, the result has `status: "elicitation_required"`, a 
 ```
 
 Completed steps are not repeated. Approval responses accept booleans, yes/no strings, or decision objects; free-text responses accept a string or an object with `text`.
+
+## Abort a run
+
+Call `abort_run` with the `run_id` of the run to stop:
+
+```json
+{"run_id": "run-id-from-response"}
+```
+
+- A run executed over MCP stops and the result has `status: "cancel_requested"`. The original `execute_plan` or `resume_run` call then returns `status: "cancelled"`.
+- A run left `running` with nothing executing it, for example after a crash, is marked cancelled. The result has `status: "cancelled"` and the run.
+- A run that the desktop app or its scheduler is executing is refused. Abort it in the app.
+- A finished run is refused.
+
+!!! note
+    `abort_run` still works while an app update is pending, so a stuck run does not keep the update waiting.
 
 ## Run MCP-only mode
 

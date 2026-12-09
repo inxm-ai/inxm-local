@@ -4178,7 +4178,6 @@ enum AbortOutcome {
 }
 
 async fn abort_run(env: &EngineEnv, run_id: &str) -> anyhow::Result<AbortOutcome> {
-    let mut receiver_gone = false;
     let cancel = {
         let mut cancellations = env.run_cancellations.lock().await;
         match cancellations.remove(run_id) {
@@ -4198,24 +4197,54 @@ async fn abort_run(env: &EngineEnv, run_id: &str) -> anyhow::Result<AbortOutcome
             return Ok(AbortOutcome::Signalled);
         }
         env.run_cancellations.lock().await.remove(run_id);
-        receiver_gone = true;
     }
 
     let storage = env.storage()?;
     let Ok(run) = storage.runs().load(run_id) else {
         return Ok(AbortOutcome::Unavailable);
     };
-    let has_running_step = run
-        .step_runs
-        .values()
-        .any(|step| step.status == crate::executor::StepRunStatus::Running);
-    if matches!(run.status, executor::RunStatus::Running) && (receiver_gone || !has_running_step) {
-        return Ok(AbortOutcome::Cleaned(Box::new(mark_run_cancelled(
-            &storage, run_id,
-        )?)));
+    match cancel_if_orphaned(&storage, &run, env.triggered_by())? {
+        OrphanCheck::Cancelled(run) => Ok(AbortOutcome::Cleaned(run)),
+        OrphanCheck::NotRunning | OrphanCheck::Live => Ok(AbortOutcome::Unavailable),
     }
+}
 
-    Ok(AbortOutcome::Unavailable)
+/// Result of [`cancel_if_orphaned`].
+pub(crate) enum OrphanCheck {
+    /// The run is not `running`, so there is nothing to clean up.
+    NotRunning,
+    /// Some executor (any surface, any process) still holds the run.
+    Live,
+    /// Nothing was executing the run; it is now recorded as cancelled.
+    Cancelled(Box<Run>),
+}
+
+/// Cancel a `running` run that no executor holds any more.
+///
+/// Every executor holds the run's lifecycle lock until it returns or is
+/// dropped (see `executor::execute`), whichever surface started it. A free
+/// lock therefore means nothing executes this run any more: it is an orphan
+/// (e.g. an MCP request dropped mid-step, issue #42) and is safe to cancel.
+/// A held lock means a live run the caller cannot signal.
+pub(crate) fn cancel_if_orphaned(
+    storage: &StorageRoot,
+    run: &Run,
+    triggered_by: &'static str,
+) -> anyhow::Result<OrphanCheck> {
+    if !matches!(run.status, executor::RunStatus::Running) {
+        return Ok(OrphanCheck::NotRunning);
+    }
+    let Ok(_lifecycle) = storage.runs().lock_lifecycle(&run.id) else {
+        return Ok(OrphanCheck::Live);
+    };
+    tracing::info!(
+        run_id = run.id,
+        triggered_by,
+        "cancelling orphaned run with no live executor"
+    );
+    Ok(OrphanCheck::Cancelled(Box::new(mark_run_cancelled_inner(
+        storage, &run.id, false,
+    )?)))
 }
 
 /// Delete a finished run's record. Token-usage ledger entries stay: they are
@@ -4244,7 +4273,7 @@ async fn delete_run(env: &EngineEnv, run_id: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn mark_run_cancelled(storage: &StorageRoot, run_id: &str) -> anyhow::Result<Run> {
+pub(crate) fn mark_run_cancelled(storage: &StorageRoot, run_id: &str) -> anyhow::Result<Run> {
     let _lifecycle = storage.runs().lock_lifecycle(run_id)?;
     mark_run_cancelled_inner(storage, run_id, false)
 }
@@ -5905,6 +5934,57 @@ mod tests {
             AbortOutcome::Cleaned(_)
         ));
         assert!(!env.run_cancellations.lock().await.contains_key(&run_id));
+    }
+
+    /// Issue #42: an MCP `execute_plan` whose client disconnected dropped its
+    /// executor mid-step, leaving `running` on disk with a `running` step and
+    /// no cancellation entry. Nothing executes it, so Abort must clean it up.
+    #[tokio::test]
+    async fn abort_run_cleans_up_orphan_with_running_step() {
+        let tmp = tempfile::tempdir().unwrap();
+        let env = test_env(DataPaths::at(tmp.path().to_owned()));
+        let storage = env.storage().unwrap();
+        let mut run = Run::new("plan", 1);
+        let mut step = crate::storage::runs::StepRun::new("prune");
+        step.status = crate::executor::StepRunStatus::Running;
+        run.step_runs.insert("prune".to_owned(), step);
+        let run_id = run.id.clone();
+        storage.runs().save(&run).unwrap();
+
+        let AbortOutcome::Cleaned(cleaned) = abort_run(&env, &run_id).await.unwrap() else {
+            panic!("orphaned run was not cleaned up");
+        };
+        assert_eq!(cleaned.status, executor::RunStatus::Cancelled);
+        assert_eq!(
+            cleaned.step_runs["prune"].status,
+            crate::executor::StepRunStatus::Cancelled
+        );
+    }
+
+    /// A run whose lifecycle lock is held is being executed somewhere (an MCP
+    /// request, the scheduler, another process); Abort must not rewrite it.
+    #[tokio::test]
+    async fn abort_run_leaves_unregistered_run_with_live_executor() {
+        let tmp = tempfile::tempdir().unwrap();
+        let env = test_env(DataPaths::at(tmp.path().to_owned()));
+        let storage = env.storage().unwrap();
+        let mut run = Run::new("plan", 1);
+        let mut step = crate::storage::runs::StepRun::new("prune");
+        step.status = crate::executor::StepRunStatus::Running;
+        run.step_runs.insert("prune".to_owned(), step);
+        let run_id = run.id.clone();
+        storage.runs().save(&run).unwrap();
+        let executor_lock = storage.runs().lock_lifecycle(&run_id).unwrap();
+
+        assert!(matches!(
+            abort_run(&env, &run_id).await.unwrap(),
+            AbortOutcome::Unavailable
+        ));
+        assert_eq!(
+            storage.runs().load(&run_id).unwrap().status,
+            executor::RunStatus::Running
+        );
+        drop(executor_lock);
     }
 
     #[test]
