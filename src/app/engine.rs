@@ -4203,24 +4203,47 @@ async fn abort_run(env: &EngineEnv, run_id: &str) -> anyhow::Result<AbortOutcome
     let Ok(run) = storage.runs().load(run_id) else {
         return Ok(AbortOutcome::Unavailable);
     };
-    if !matches!(run.status, executor::RunStatus::Running) {
-        return Ok(AbortOutcome::Unavailable);
+    match cancel_if_orphaned(&storage, &run, env.triggered_by())? {
+        OrphanCheck::Cancelled(run) => Ok(AbortOutcome::Cleaned(run)),
+        OrphanCheck::NotRunning | OrphanCheck::Live => Ok(AbortOutcome::Unavailable),
     }
-    // Every executor holds the run's lifecycle lock until it returns or is
-    // dropped (see `executor::execute`), whichever surface started it. A free
-    // lock therefore means nothing executes this run any more: it is an
-    // orphan (e.g. an MCP request dropped mid-step, issue #42) and is safe to
-    // cancel. A held lock means a live run this engine cannot signal.
-    let Ok(_lifecycle) = storage.runs().lock_lifecycle(run_id) else {
-        return Ok(AbortOutcome::Unavailable);
+}
+
+/// Result of [`cancel_if_orphaned`].
+pub(crate) enum OrphanCheck {
+    /// The run is not `running`, so there is nothing to clean up.
+    NotRunning,
+    /// Some executor (any surface, any process) still holds the run.
+    Live,
+    /// Nothing was executing the run; it is now recorded as cancelled.
+    Cancelled(Box<Run>),
+}
+
+/// Cancel a `running` run that no executor holds any more.
+///
+/// Every executor holds the run's lifecycle lock until it returns or is
+/// dropped (see `executor::execute`), whichever surface started it. A free
+/// lock therefore means nothing executes this run any more: it is an orphan
+/// (e.g. an MCP request dropped mid-step, issue #42) and is safe to cancel.
+/// A held lock means a live run the caller cannot signal.
+pub(crate) fn cancel_if_orphaned(
+    storage: &StorageRoot,
+    run: &Run,
+    triggered_by: &'static str,
+) -> anyhow::Result<OrphanCheck> {
+    if !matches!(run.status, executor::RunStatus::Running) {
+        return Ok(OrphanCheck::NotRunning);
+    }
+    let Ok(_lifecycle) = storage.runs().lock_lifecycle(&run.id) else {
+        return Ok(OrphanCheck::Live);
     };
     tracing::info!(
-        run_id,
-        triggered_by = env.triggered_by(),
+        run_id = run.id,
+        triggered_by,
         "cancelling orphaned run with no live executor"
     );
-    Ok(AbortOutcome::Cleaned(Box::new(mark_run_cancelled_inner(
-        &storage, run_id, false,
+    Ok(OrphanCheck::Cancelled(Box::new(mark_run_cancelled_inner(
+        storage, &run.id, false,
     )?)))
 }
 
@@ -4250,7 +4273,7 @@ async fn delete_run(env: &EngineEnv, run_id: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn mark_run_cancelled(storage: &StorageRoot, run_id: &str) -> anyhow::Result<Run> {
+pub(crate) fn mark_run_cancelled(storage: &StorageRoot, run_id: &str) -> anyhow::Result<Run> {
     let _lifecycle = storage.runs().lock_lifecycle(run_id)?;
     mark_run_cancelled_inner(storage, run_id, false)
 }
