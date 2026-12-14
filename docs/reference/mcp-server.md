@@ -63,7 +63,7 @@ Call `execute_plan` with a plan reference and an input object:
 Missing, unknown, or incorrectly typed inputs are rejected before execution. Tool results include MCP `content` text and `structuredContent` JSON.
 
 !!! note
-    The run keeps going if the client's tool call times out or disconnects. Find the outcome with `list_runs` or `inspect_run`. An identical retry (same plan, `inputs` and `human_responses`, no `run_id`) while the run is still in flight joins it and returns the same outcome instead of starting a second run. Different arguments start a new run. A retry that continues a paused run (`run_id` set) while the first call is still going fails with "in use". `resume_run` behaves the same way.
+    The run keeps going if the client's tool call times out or disconnects. Find the outcome with `list_runs` or `inspect_run`. An identical retry (same plan, `inputs` and `human_responses`, no `run_id`) while the run is still in flight joins it and returns the same outcome instead of starting a second run. A joined result has `joined_existing_run: true` and a `note`. To run the same plan with the same inputs again on purpose while the first run is still going, pass `new_run: true`; it always starts a separate run. Different arguments start a new run. A retry that continues a paused run (`run_id` set) while the first call is still going fails with "in use". `resume_run` behaves the same way.
 
 ## Resume human interaction
 
