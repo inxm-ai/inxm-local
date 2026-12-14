@@ -63,7 +63,7 @@ Call `execute_plan` with a plan reference and an input object:
 Missing, unknown, or incorrectly typed inputs are rejected before execution. Tool results include MCP `content` text and `structuredContent` JSON.
 
 !!! note
-    The run keeps going if the client's tool call times out or disconnects. Find the outcome with `list_runs` or `inspect_run`. Calling `execute_plan` again starts a second run. The same applies to `resume_run`.
+    The run keeps going if the client's tool call times out or disconnects. Find the outcome with `list_runs` or `inspect_run`. An identical retry (same plan, `inputs` and `human_responses`, no `run_id`) while the run is still in flight joins it and returns the same outcome instead of starting a second run. Different arguments start a new run. A retry that continues a paused run (`run_id` set) while the first call is still going fails with "in use". `resume_run` behaves the same way.
 
 ## Resume human interaction
 
@@ -91,6 +91,8 @@ Call `abort_run` with the `run_id` of the run to stop:
 - A run left `running` with nothing executing it, for example after a crash, is marked cancelled. The result has `status: "cancelled"` and the run.
 - A run that the desktop app or its scheduler is executing is refused. Abort it in the app.
 - A finished run is refused.
+
+The desktop app's Abort can also stop a run executing over MCP.
 
 !!! note
     `abort_run` still works while an app update is pending, so a stuck run does not keep the update waiting.
