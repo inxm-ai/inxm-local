@@ -808,10 +808,8 @@ mod unix_process {
     pub unsafe fn process_is_running(pid: i32) -> bool {
         const NO_SIGNAL: i32 = 0;
         // SAFETY: signal 0 performs existence/permission checking only.
-        if unsafe { kill(pid, NO_SIGNAL) } != 0 {
-            return false;
-        }
-        true
+        let status = unsafe { kill(pid, NO_SIGNAL) };
+        status == 0
     }
 }
 
