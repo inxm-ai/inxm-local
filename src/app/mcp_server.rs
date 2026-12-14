@@ -79,6 +79,7 @@ impl ServerStatus {
 /// so a key can never be forged across an argument boundary either.
 const COMPILE_PLAN_DEDUP_PREFIX: &str = "compile_plan\u{1f}";
 const EDIT_PLAN_DEDUP_PREFIX: &str = "edit_plan\u{1f}";
+const EXECUTE_PLAN_DEDUP_PREFIX: &str = "execute_plan\u{1f}";
 /// Separator between the fields of a multi-argument dedup key.
 const DEDUP_FIELD_SEPARATOR: char = '\u{1f}';
 
@@ -86,11 +87,12 @@ const DEDUP_FIELD_SEPARATOR: char = '\u{1f}';
 struct McpState {
     paths: DataPaths,
     activities: ActivityRegistry,
-    /// Compile/edit work currently running detached from any HTTP request,
-    /// keyed by a normalized request fingerprint (see [`await_detached`]).
-    /// A client retry — typically fired after its own tool-call timeout
-    /// while the original compile is still running — joins the detached task
-    /// instead of paying for a second compile that saves a duplicate plan.
+    /// Compile/edit/repair work and new `execute_plan` runs currently running
+    /// detached from any HTTP request, keyed by a normalized request
+    /// fingerprint (see [`await_detached_as`]). A client retry — typically
+    /// fired after its own tool-call timeout while the original is still
+    /// running — joins the detached task instead of saving a duplicate plan
+    /// or executing the same steps a second time.
     compiles: InFlightCompiles,
     /// Abort signals for runs this server is executing, shared with the
     /// desktop engine so its Abort can stop them too (see [`AbortableRun`]).
@@ -879,13 +881,15 @@ async fn compile_plan_work(
 /// keeps going and eventually logs its own outcome, but nothing would ever
 /// record that the caller stopped listening.
 struct DetachedCompileGuard {
+    kind: DetachedKind,
     operation: &'static str,
     completed: bool,
 }
 
 impl DetachedCompileGuard {
-    fn new(operation: &'static str) -> Self {
+    fn new(kind: DetachedKind, operation: &'static str) -> Self {
         Self {
+            kind,
             operation,
             completed: false,
         }
@@ -894,14 +898,42 @@ impl DetachedCompileGuard {
 
 impl Drop for DetachedCompileGuard {
     fn drop(&mut self) {
-        if !self.completed {
-            tracing::warn!(
+        if self.completed {
+            return;
+        }
+        match self.kind {
+            DetachedKind::Compile => tracing::warn!(
                 operation = self.operation,
                 triggered_by = "mcp_client",
                 "MCP client disconnected during {}; compilation continues detached \
                  and the plan will appear in list_plans when it finishes",
                 self.operation
-            );
+            ),
+            DetachedKind::Run => tracing::warn!(
+                operation = self.operation,
+                triggered_by = "mcp_client",
+                "MCP client disconnected during {}; the run continues detached and \
+                 its outcome will appear in list_runs",
+                self.operation
+            ),
+        }
+    }
+}
+
+/// What a detached task does, for its log lines.
+#[derive(Clone, Copy)]
+enum DetachedKind {
+    /// Compiler work: compile, edit or repair a plan.
+    Compile,
+    /// Plan execution: `execute_plan` or `resume_run`.
+    Run,
+}
+
+impl DetachedKind {
+    fn noun(self) -> &'static str {
+        match self {
+            Self::Compile => "compile",
+            Self::Run => "run",
         }
     }
 }
@@ -919,46 +951,74 @@ fn lock_registry(
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// Run `work` detached from the caller and await its published outcome.
-///
-/// The work is spawned as its own tokio task and always runs to completion,
-/// even when the awaiting request handler is dropped mid-flight. A second
-/// call with the same `key` while the work is still running joins the same
-/// outcome instead of starting the work again — the natural client behavior
-/// after a tool-call timeout is an identical retry, which would otherwise
-/// fork one compiler subprocess per attempt.
+/// [`await_detached_as`] for compiler work, which always has a dedup key.
 async fn await_detached(
     registry: &InFlightCompiles,
     operation: &'static str,
     key: String,
     work: impl std::future::Future<Output = anyhow::Result<Value>> + Send + 'static,
 ) -> anyhow::Result<Value> {
+    await_detached_as(registry, DetachedKind::Compile, operation, Some(key), work).await
+}
+
+/// Run `work` detached from the caller and await its published outcome.
+///
+/// The work is spawned as its own tokio task and always runs to completion,
+/// even when the awaiting request handler is dropped mid-flight. axum drops
+/// it as soon as the client disconnects, typically on the client's own
+/// tool-call timeout; awaiting the work inline would kill it with the request
+/// (for a run: kill its step and leave it `running` on disk, issue #42).
+///
+/// A second call with the same `key` while the work is still running joins
+/// the same outcome instead of starting the work again — the natural client
+/// behavior after a tool-call timeout is an identical retry, which would
+/// otherwise fork one compiler subprocess, or start one more run of the same
+/// side-effecting steps, per attempt. Work with no `key` never joins.
+async fn await_detached_as(
+    registry: &InFlightCompiles,
+    kind: DetachedKind,
+    operation: &'static str,
+    key: Option<String>,
+    work: impl std::future::Future<Output = anyhow::Result<Value>> + Send + 'static,
+) -> anyhow::Result<Value> {
+    let noun = kind.noun();
     let mut receiver = {
         let mut in_flight = lock_registry(registry);
-        match in_flight.get(&key) {
+        match key.as_ref().and_then(|key| in_flight.get(key)) {
             Some(receiver) => {
-                tracing::info!(
-                    operation,
-                    triggered_by = "mcp_client",
-                    "identical request while a compile is in flight; joining it instead of \
-                     starting a second compiler subprocess"
-                );
+                match kind {
+                    DetachedKind::Compile => tracing::info!(
+                        operation,
+                        triggered_by = "mcp_client",
+                        "identical request while a compile is in flight; joining it instead of \
+                         starting a second compiler subprocess"
+                    ),
+                    DetachedKind::Run => tracing::info!(
+                        operation,
+                        triggered_by = "mcp_client",
+                        "identical request while a run is in flight; joining it instead of \
+                         starting a second run"
+                    ),
+                }
                 receiver.clone()
             }
             None => {
                 let (sender, receiver) = tokio::sync::watch::channel(None);
-                in_flight.insert(key.clone(), receiver.clone());
+                if let Some(key) = &key {
+                    in_flight.insert(key.clone(), receiver.clone());
+                }
                 let compile_id = uuid::Uuid::new_v4().to_string();
                 tracing::info!(
                     operation,
                     compile_id,
                     triggered_by = "mcp_client",
-                    "detached compile started"
+                    "detached {noun} started"
                 );
                 let registry = registry.clone();
                 // Keep the publisher outside the worker task: a panic in the
-                // compiler/repair future then becomes a terminal result and
-                // removes the dedup key instead of stranding retries forever.
+                // compiler/repair/executor future then becomes a terminal
+                // result and removes the dedup key instead of stranding
+                // retries forever.
                 let worker = tokio::spawn(work);
                 tokio::spawn(async move {
                     let started = std::time::Instant::now();
@@ -975,7 +1035,7 @@ async fn await_detached(
                             compile_id,
                             duration_ms,
                             outcome = "success",
-                            "detached compile finished"
+                            "detached {noun} finished"
                         ),
                         Err(error) => tracing::error!(
                             operation,
@@ -983,95 +1043,30 @@ async fn await_detached(
                             duration_ms,
                             outcome = "failure",
                             error,
-                            "detached compile failed"
+                            "detached {noun} failed"
                         ),
                     }
                     // Publish before deregistering: the registry's receiver
                     // clone keeps the channel alive, so the send reaches any
                     // still-connected waiters even after every client hung up.
                     let _ = sender.send(Some(outcome));
-                    lock_registry(&registry).remove(&key);
+                    if let Some(key) = key {
+                        lock_registry(&registry).remove(&key);
+                    }
                 });
                 receiver
             }
         }
     };
-    let mut guard = DetachedCompileGuard::new(operation);
+    let mut guard = DetachedCompileGuard::new(kind, operation);
     let outcome = receiver
         .wait_for(|outcome| outcome.is_some())
         .await
-        .map_err(|_| {
-            anyhow::anyhow!("the detached compile task ended without publishing a result")
-        })?
+        .map_err(|_| anyhow::anyhow!("the detached {noun} task ended without publishing a result"))?
         .clone()
         .expect("wait_for only returns once an outcome is published");
     guard.completed = true;
     outcome.map_err(|message| anyhow::anyhow!(message))
-}
-
-/// Run executor work in a task detached from the HTTP request lifetime.
-///
-/// axum drops the handler future when the MCP client disconnects (typically
-/// its own tool-call timeout firing before a long step finishes). Awaiting the
-/// executor inline dropped it mid-step: the child process died and the run
-/// stayed `running` on disk with nothing executing it (issue #42). The spawned
-/// task always runs to completion and persists the outcome, so a client that
-/// gave up finds the finished run via `list_runs`/`inspect_run`.
-async fn await_detached_run(
-    operation: &'static str,
-    work: impl std::future::Future<Output = anyhow::Result<Value>> + Send + 'static,
-) -> anyhow::Result<Value> {
-    let worker = tokio::spawn(async move {
-        let started = std::time::Instant::now();
-        let result = work.await;
-        let duration_ms = started.elapsed().as_millis() as u64;
-        match &result {
-            Ok(_) => tracing::info!(
-                operation,
-                duration_ms,
-                outcome = "success",
-                "detached run request finished"
-            ),
-            Err(error) => tracing::warn!(
-                operation,
-                duration_ms,
-                outcome = "failure",
-                error = %format!("{error:#}"),
-                "detached run request failed"
-            ),
-        }
-        result
-    });
-    let mut guard = DetachedRunGuard {
-        operation,
-        completed: false,
-    };
-    let result = worker.await.map_err(|error| {
-        anyhow::anyhow!("detached {operation} task ended before reporting an outcome: {error}")
-    })?;
-    guard.completed = true;
-    result
-}
-
-/// Logs when the MCP client stops waiting for a detached run, so the
-/// disconnect is visible next to the run's own outcome in the logs.
-struct DetachedRunGuard {
-    operation: &'static str,
-    completed: bool,
-}
-
-impl Drop for DetachedRunGuard {
-    fn drop(&mut self) {
-        if !self.completed {
-            tracing::warn!(
-                operation = self.operation,
-                triggered_by = "mcp_client",
-                "MCP client disconnected during {}; the run continues detached and \
-                 its outcome will appear in list_runs",
-                self.operation
-            );
-        }
-    }
 }
 
 /// Consent-gated usage tally attributed to the MCP surface (see
@@ -1348,6 +1343,11 @@ async fn execute_plan(state: &McpState, args: ExecuteArgs) -> anyhow::Result<Val
     };
     // Explicit null / "" means "use the declared default".
     let inputs = engine::drop_inputs_deferring_to_defaults(&plan, inputs);
+    // A call continuing a paused run already holds its lifecycle lock, so a
+    // concurrent retry of it fails with "in use" before reaching this point.
+    let join_key = checkpoint
+        .is_none()
+        .then(|| execute_plan_dedup_key(&plan, &inputs, &args.human_responses));
 
     let (progress_tx, mut progress_rx) = tokio::sync::mpsc::unbounded_channel::<ProgressEvent>();
     let (human_tx, mut human_rx) = tokio::sync::mpsc::unbounded_channel::<HumanRequest>();
@@ -1368,7 +1368,7 @@ async fn execute_plan(state: &McpState, args: ExecuteArgs) -> anyhow::Result<Val
 
     let task_state = state.clone();
     let human_responses = args.human_responses;
-    await_detached_run("execute_plan", async move {
+    let execution = async move {
         let mut progress = Vec::new();
         let mut elicitation = None;
         let mut response_error = None;
@@ -1436,8 +1436,35 @@ async fn execute_plan(state: &McpState, args: ExecuteArgs) -> anyhow::Result<Val
 
         count_run_outcome(&task_state, &run.status, false);
         Ok(json!({ "run": run, "progress": progress }))
-    })
+    };
+    await_detached_as(
+        &state.compiles,
+        DetachedKind::Run,
+        "execute_plan",
+        join_key,
+        execution,
+    )
     .await
+}
+
+/// Fingerprint of an `execute_plan` call that starts a new run, so an
+/// identical retry joins the run still in flight (see [`await_detached_as`]).
+/// Keys are sorted so the same arguments always produce the same key.
+fn execute_plan_dedup_key(
+    plan: &crate::plan::types::Plan,
+    inputs: &IndexMap<String, Value>,
+    human_responses: &HashMap<String, Value>,
+) -> String {
+    let inputs: std::collections::BTreeMap<_, _> = inputs.iter().collect();
+    let human_responses: std::collections::BTreeMap<_, _> = human_responses.iter().collect();
+    format!(
+        "{EXECUTE_PLAN_DEDUP_PREFIX}{}{DEDUP_FIELD_SEPARATOR}{}{DEDUP_FIELD_SEPARATOR}{}\
+         {DEDUP_FIELD_SEPARATOR}{}",
+        plan.metadata.id,
+        plan.metadata.version,
+        json!(inputs),
+        json!(human_responses),
+    )
 }
 
 /// The wire shape of one progress event in `execute_plan`/`resume_run`
@@ -1666,7 +1693,7 @@ async fn resume_run(state: &McpState, args: ResumeRunArgs) -> anyhow::Result<Val
     };
 
     let task_state = state.clone();
-    await_detached_run("resume_run", async move {
+    let execution = async move {
         let mut progress = Vec::new();
         let mut elicitation = None;
         let (mut abortable, mut cancel_rx) = AbortableRun::new(&task_state.runs);
@@ -1718,7 +1745,16 @@ async fn resume_run(state: &McpState, args: ResumeRunArgs) -> anyhow::Result<Val
         // `resume_run` only exists for repaired runs, so success here is healed.
         count_run_outcome(&task_state, &run.status, true);
         Ok(json!({ "run": run, "progress": progress }))
-    })
+    };
+    // No join key: the run's lifecycle lock already turns a concurrent retry
+    // into an "in use" error.
+    await_detached_as(
+        &state.compiles,
+        DetachedKind::Run,
+        "resume_run",
+        None,
+        execution,
+    )
     .await
 }
 
@@ -1946,8 +1982,8 @@ fn tools() -> Vec<Value> {
         tool(
             "execute_plan",
             "Execute a plan. Human steps return elicitation_required unless human_responses supplies answers. \
-             The run keeps going if this call times out; find its outcome with list_runs or inspect_run \
-             instead of calling execute_plan again, which would start a second run.",
+             The run keeps going if this call times out: an identical retry while it is still running \
+             joins it instead of starting a second run, and list_runs or inspect_run show its outcome.",
             json!({
                 "type":"object",
                 "properties": {
@@ -2343,6 +2379,36 @@ mod tests {
         };
         assert_eq!(run.status, executor::RunStatus::Succeeded);
         assert!(storage.runs().lock_lifecycle(&run.id).is_ok());
+    }
+
+    /// Review on #43: a client whose `execute_plan` timed out typically
+    /// retries the identical call. That must join the run still in flight,
+    /// not start a second run of the same side-effecting steps.
+    #[tokio::test]
+    async fn identical_execute_plan_retry_joins_the_run_in_flight() {
+        let (_tmp, state) = test_state();
+        let storage = storage(&state).unwrap();
+        let plan = bash_plan("sleep 1; printf '{\"ok\":true}'");
+        storage.plans().save(&plan).unwrap();
+        let call = || ExecuteArgs {
+            plan_ref: plan.metadata.id.clone(),
+            run_id: None,
+            inputs: None,
+            human_responses: Default::default(),
+        };
+
+        let client_timeout = std::time::Duration::from_millis(300);
+        assert!(
+            tokio::time::timeout(client_timeout, execute_plan(&state, call()))
+                .await
+                .is_err()
+        );
+        let retried = execute_plan(&state, call()).await.unwrap();
+
+        let runs = storage.runs().list().unwrap();
+        assert_eq!(runs.len(), 1, "the retry started a second run");
+        assert_eq!(retried["run"]["id"], runs[0].id.as_str());
+        assert_eq!(retried["run"]["status"], "succeeded");
     }
 
     /// [`echo_plan`] with its single step replaced by a bash CODE_CALL.
