@@ -20,6 +20,7 @@ use tokio::net::TcpListener;
 
 use crate::app::activity::{ActivityKind, ActivityOrigin, ActivityRegistry};
 use crate::app::engine::{self, AppSettings, DataPaths};
+use crate::app::run_aborts::RunAborts;
 use crate::app::schedule_store;
 use crate::executor::{self, ExecutorConfig, HumanDecision, HumanRequest, ProgressEvent};
 use crate::hostenv::EnvProbe;
@@ -91,9 +92,9 @@ struct McpState {
     /// while the original compile is still running — joins the detached task
     /// instead of paying for a second compile that saves a duplicate plan.
     compiles: InFlightCompiles,
-    /// Cancel signals for runs this server is executing, so `abort_run` can
-    /// stop them (see [`AbortableRun`]).
-    runs: McpRunCancellations,
+    /// Abort signals for runs this server is executing, shared with the
+    /// desktop engine so its Abort can stop them too (see [`AbortableRun`]).
+    runs: RunAborts,
 }
 
 /// Latest published outcome of a detached compile: `None` while in flight,
@@ -105,10 +106,6 @@ type CompileOutcome = Option<Result<Value, String>>;
 /// keeps the watch channel alive even after every requesting client has
 /// disconnected, and lets an identical retry join the running work.
 type InFlightCompiles = Arc<Mutex<HashMap<String, tokio::sync::watch::Receiver<CompileOutcome>>>>;
-
-/// Cancel signals for runs this MCP server is executing, keyed by run id.
-/// `None` marks a run whose cancellation was already requested.
-type McpRunCancellations = Arc<Mutex<HashMap<String, Option<tokio::sync::oneshot::Sender<()>>>>>;
 
 // JSON-RPC 2.0 error codes (rather than collapsing everything onto the
 // implementation-defined `-32000`).
@@ -310,7 +307,12 @@ impl ListArgs {
 const DEFAULT_LIST_RUNS_LIMIT: usize = 100;
 
 pub fn spawn(paths: DataPaths, port: u16) -> std::sync::mpsc::Receiver<ServerStatus> {
-    spawn_with_activities(paths, port, ActivityRegistry::default())
+    spawn_with_activities(
+        paths,
+        port,
+        ActivityRegistry::default(),
+        RunAborts::default(),
+    )
 }
 
 /// Start the server with a registry shared with the desktop engine. The
@@ -319,6 +321,7 @@ pub fn spawn_with_activities(
     paths: DataPaths,
     port: u16,
     activities: ActivityRegistry,
+    runs: RunAborts,
 ) -> std::sync::mpsc::Receiver<ServerStatus> {
     let (status_tx, status_rx) = std::sync::mpsc::channel();
     let _ = status_tx.send(ServerStatus::Starting { port });
@@ -384,7 +387,7 @@ pub fn spawn_with_activities(
                         paths,
                         activities,
                         compiles: Arc::default(),
-                        runs: Arc::default(),
+                        runs,
                     }));
 
                 let _ = status_tx.send(ServerStatus::Running {
@@ -1723,13 +1726,13 @@ async fn resume_run(state: &McpState, args: ResumeRunArgs) -> anyhow::Result<Val
 /// executor has announced its id, and forgets it when the execution ends,
 /// however it ends (finished, failed, aborted, or the task panicked).
 struct AbortableRun {
-    registry: McpRunCancellations,
+    registry: RunAborts,
     cancel: Option<tokio::sync::oneshot::Sender<()>>,
     run_id: Option<String>,
 }
 
 impl AbortableRun {
-    fn new(registry: &McpRunCancellations) -> (Self, tokio::sync::oneshot::Receiver<()>) {
+    fn new(registry: &RunAborts) -> (Self, tokio::sync::oneshot::Receiver<()>) {
         let (cancel, cancel_rx) = tokio::sync::oneshot::channel();
         let run = Self {
             registry: registry.clone(),
@@ -1742,7 +1745,7 @@ impl AbortableRun {
     /// Register the cancel signal under `run_id` on the first progress event.
     fn announce(&mut self, run_id: &str) {
         if let Some(cancel) = self.cancel.take() {
-            lock_runs(&self.registry).insert(run_id.to_owned(), Some(cancel));
+            self.registry.register(run_id, cancel);
             self.run_id = Some(run_id.to_owned());
         }
     }
@@ -1751,19 +1754,9 @@ impl AbortableRun {
 impl Drop for AbortableRun {
     fn drop(&mut self) {
         if let Some(run_id) = &self.run_id {
-            lock_runs(&self.registry).remove(run_id);
+            self.registry.forget(run_id);
         }
     }
-}
-
-/// Lock the run-cancellation registry, recovering a poisoned lock for the
-/// same reason as [`lock_registry`].
-fn lock_runs(
-    registry: &McpRunCancellations,
-) -> std::sync::MutexGuard<'_, HashMap<String, Option<tokio::sync::oneshot::Sender<()>>>> {
-    registry
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 /// Record an `abort_run` request once its executor has been dropped (which
@@ -1787,19 +1780,9 @@ fn finish_aborted_run(
 /// [`engine::cancel_if_orphaned`]). Runs held by the desktop app or the
 /// scheduler are refused, since only they can stop their own executor.
 fn abort_run(state: &McpState, args: RunRefArgs) -> anyhow::Result<Value> {
-    let signal = {
-        let mut runs = lock_runs(&state.runs);
-        runs.get_mut(&args.run_id).map(Option::take)
-    };
-    let signalled = match signal {
-        Some(Some(cancel)) => cancel.send(()).is_ok(),
-        // A cancellation was already requested and is still in progress.
-        Some(None) => true,
-        None => false,
-    };
-    // A failed send means the executing task ended between lookup and
-    // signal: check the record below like any other run.
-    if signalled {
+    // `signal` is false when the executing task ended between lookup and
+    // signal: the record is then checked below like any other run.
+    if state.runs.signal(&args.run_id) {
         return Ok(cancel_requested(&args.run_id));
     }
 
@@ -2201,7 +2184,7 @@ mod tests {
             paths: DataPaths::at(tmp.path().to_owned()),
             activities: ActivityRegistry::default(),
             compiles: Arc::default(),
-            runs: Arc::default(),
+            runs: RunAborts::default(),
         });
         (tmp, state)
     }
@@ -2411,7 +2394,7 @@ mod tests {
         });
 
         let run_id = loop {
-            if let Some(run_id) = lock_runs(&state.runs).keys().next().cloned() {
+            if let Some(run_id) = state.runs.registered().into_iter().next() {
                 break run_id;
             }
             assert!(started.elapsed() < std::time::Duration::from_secs(10));
@@ -2436,7 +2419,7 @@ mod tests {
             crate::executor::StepRunStatus::Cancelled
         );
         assert!(storage.runs().lock_lifecycle(&run_id).is_ok());
-        assert!(lock_runs(&state.runs).is_empty());
+        assert!(state.runs.registered().is_empty());
     }
 
     #[tokio::test]

@@ -41,6 +41,7 @@ use crate::validator;
 use super::activity::{ActivityKind, ActivityOrigin, ActivityRegistry};
 use super::commands;
 use super::console::CompileConsole;
+use super::run_aborts::RunAborts;
 use super::schedule_store;
 use super::scheduler_lock::{LockAcquisition, SchedulerLock};
 use super::support;
@@ -1548,16 +1549,22 @@ pub fn spawn(
     egui_ctx: egui::Context,
     paths: DataPaths,
 ) -> (EngineHandle, std::sync::mpsc::Receiver<RoutedEngineEvent>) {
-    spawn_with_activities(egui_ctx, paths, ActivityRegistry::default())
+    spawn_with_activities(
+        egui_ctx,
+        paths,
+        ActivityRegistry::default(),
+        RunAborts::default(),
+    )
 }
 
-/// Desktop-engine constructor that shares live activity state with the local
-/// MCP server. The two-argument [`spawn`] remains the headless/test-friendly
-/// compatibility boundary.
+/// Desktop-engine constructor that shares live activity state and MCP run
+/// abort signals with the local MCP server. The two-argument [`spawn`]
+/// remains the headless/test-friendly compatibility boundary.
 pub fn spawn_with_activities(
     egui_ctx: egui::Context,
     paths: DataPaths,
     activities: ActivityRegistry,
+    mcp_runs: RunAborts,
 ) -> (EngineHandle, std::sync::mpsc::Receiver<RoutedEngineEvent>) {
     let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel::<EngineRequest>();
     let (evt_tx, evt_rx) = std::sync::mpsc::channel::<RoutedEngineEvent>();
@@ -1593,6 +1600,7 @@ pub fn spawn_with_activities(
                             session_id: None,
                             oauth_cancellations: Arc::clone(&oauth_cancellations),
                             run_cancellations: Arc::clone(&run_cancellations),
+                            mcp_runs: mcp_runs.clone(),
                             activities: activities.clone(),
                             activity_id: None,
                         }));
@@ -1639,6 +1647,7 @@ pub fn spawn_with_activities(
                         session_id: request.session_id,
                         oauth_cancellations: Arc::clone(&oauth_cancellations),
                         run_cancellations: Arc::clone(&run_cancellations),
+                        mcp_runs: mcp_runs.clone(),
                         activities: activities.clone(),
                         activity_id: None,
                     };
@@ -1797,6 +1806,7 @@ pub fn start_scheduler_headless(
                     session_id: None,
                     oauth_cancellations: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
                     run_cancellations: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+                    mcp_runs: RunAborts::default(),
                     activities: ActivityRegistry::default(),
                     activity_id: None,
                 })
@@ -1820,6 +1830,9 @@ struct EngineEnv {
     /// `run_plan_with_timeout`). Firing the sender drops the run's
     /// execution future; the run is then persisted as `RunStatus::Cancelled`.
     run_cancellations: Arc<tokio::sync::Mutex<HashMap<String, RunCancellation>>>,
+    /// Abort signals for runs the local MCP server executes in this process,
+    /// shared with it so the desktop Abort can stop those runs too.
+    mcp_runs: RunAborts,
     activities: ActivityRegistry,
     activity_id: Option<u64>,
 }
@@ -2865,6 +2878,7 @@ async fn scheduler_loop(env: EngineEnv) {
                 .map(|session| session.id),
                 oauth_cancellations: Arc::clone(&env.oauth_cancellations),
                 run_cancellations: Arc::clone(&env.run_cancellations),
+                mcp_runs: env.mcp_runs.clone(),
                 activities: env.activities.clone(),
                 activity_id: None,
             };
@@ -4197,6 +4211,11 @@ async fn abort_run(env: &EngineEnv, run_id: &str) -> anyhow::Result<AbortOutcome
             return Ok(AbortOutcome::Signalled);
         }
         env.run_cancellations.lock().await.remove(run_id);
+    }
+    // Runs started over MCP execute detached in this process and hold their
+    // lifecycle lock, so the orphan check below would refuse them.
+    if env.mcp_runs.signal(run_id) {
+        return Ok(AbortOutcome::Signalled);
     }
 
     let storage = env.storage()?;
@@ -5707,6 +5726,7 @@ mod tests {
             session_id: None,
             oauth_cancellations: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             run_cancellations: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            mcp_runs: RunAborts::default(),
             activities: ActivityRegistry::default(),
             activity_id: None,
         }
@@ -5959,6 +5979,30 @@ mod tests {
             cleaned.step_runs["prune"].status,
             crate::executor::StepRunStatus::Cancelled
         );
+    }
+
+    /// An MCP run executes detached inside this process and holds its
+    /// lifecycle lock; the desktop Abort must still be able to stop it.
+    #[tokio::test]
+    async fn abort_run_signals_a_run_executing_over_mcp() {
+        let tmp = tempfile::tempdir().unwrap();
+        let env = test_env(DataPaths::at(tmp.path().to_owned()));
+        let storage = env.storage().unwrap();
+        let mut run = Run::new("plan", 1);
+        let mut step = crate::storage::runs::StepRun::new("prune");
+        step.status = crate::executor::StepRunStatus::Running;
+        run.step_runs.insert("prune".to_owned(), step);
+        let run_id = run.id.clone();
+        storage.runs().save(&run).unwrap();
+        let _mcp_executor_lock = storage.runs().lock_lifecycle(&run_id).unwrap();
+        let (cancel, cancel_rx) = tokio::sync::oneshot::channel();
+        env.mcp_runs.register(&run_id, cancel);
+
+        assert!(matches!(
+            abort_run(&env, &run_id).await.unwrap(),
+            AbortOutcome::Signalled
+        ));
+        assert!(cancel_rx.await.is_ok());
     }
 
     /// A run whose lifecycle lock is held is being executed somewhere (an MCP
