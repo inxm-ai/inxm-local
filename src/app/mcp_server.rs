@@ -231,6 +231,10 @@ struct ExecuteArgs {
     /// approval prompts, or {"decision":"approve|reject|text","text":"..."}.
     #[serde(default)]
     human_responses: HashMap<String, Value>,
+    /// Start a separate run even when an identical call is still running
+    /// this plan with the same inputs, instead of joining that run.
+    #[serde(default)]
+    new_run: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -958,7 +962,16 @@ async fn await_detached(
     key: String,
     work: impl std::future::Future<Output = anyhow::Result<Value>> + Send + 'static,
 ) -> anyhow::Result<Value> {
-    await_detached_as(registry, DetachedKind::Compile, operation, Some(key), work).await
+    await_detached_as(registry, DetachedKind::Compile, operation, Some(key), work)
+        .await
+        .map(|detached| detached.outcome)
+}
+
+/// Outcome of [`await_detached_as`], and whether it came from joining work
+/// an identical earlier call had started.
+struct DetachedOutcome {
+    outcome: Value,
+    joined: bool,
 }
 
 /// Run `work` detached from the caller and await its published outcome.
@@ -980,8 +993,9 @@ async fn await_detached_as(
     operation: &'static str,
     key: Option<String>,
     work: impl std::future::Future<Output = anyhow::Result<Value>> + Send + 'static,
-) -> anyhow::Result<Value> {
+) -> anyhow::Result<DetachedOutcome> {
     let noun = kind.noun();
+    let mut joined = false;
     let mut receiver = {
         let mut in_flight = lock_registry(registry);
         match key.as_ref().and_then(|key| in_flight.get(key)) {
@@ -1000,6 +1014,7 @@ async fn await_detached_as(
                          starting a second run"
                     ),
                 }
+                joined = true;
                 receiver.clone()
             }
             None => {
@@ -1066,7 +1081,8 @@ async fn await_detached_as(
         .clone()
         .expect("wait_for only returns once an outcome is published");
     guard.completed = true;
-    outcome.map_err(|message| anyhow::anyhow!(message))
+    let outcome = outcome.map_err(|message| anyhow::anyhow!(message))?;
+    Ok(DetachedOutcome { outcome, joined })
 }
 
 /// Consent-gated usage tally attributed to the MCP surface (see
@@ -1345,8 +1361,7 @@ async fn execute_plan(state: &McpState, args: ExecuteArgs) -> anyhow::Result<Val
     let inputs = engine::drop_inputs_deferring_to_defaults(&plan, inputs);
     // A call continuing a paused run already holds its lifecycle lock, so a
     // concurrent retry of it fails with "in use" before reaching this point.
-    let join_key = checkpoint
-        .is_none()
+    let join_key = (checkpoint.is_none() && !args.new_run)
         .then(|| execute_plan_dedup_key(&plan, &inputs, &args.human_responses));
 
     let (progress_tx, mut progress_rx) = tokio::sync::mpsc::unbounded_channel::<ProgressEvent>();
@@ -1437,15 +1452,29 @@ async fn execute_plan(state: &McpState, args: ExecuteArgs) -> anyhow::Result<Val
         count_run_outcome(&task_state, &run.status, false);
         Ok(json!({ "run": run, "progress": progress }))
     };
-    await_detached_as(
+    let detached = await_detached_as(
         &state.compiles,
         DetachedKind::Run,
         "execute_plan",
         join_key,
         execution,
     )
-    .await
+    .await?;
+    if !detached.joined {
+        return Ok(detached.outcome);
+    }
+    // Tell the caller it got another call's run back, so a deliberate
+    // second run is never merged silently.
+    let mut outcome = detached.outcome;
+    if let Some(response) = outcome.as_object_mut() {
+        response.insert("joined_existing_run".to_owned(), json!(true));
+        response.insert("note".to_owned(), json!(JOINED_RUN_NOTE));
+    }
+    Ok(outcome)
 }
+
+const JOINED_RUN_NOTE: &str = "An identical execute_plan call was already running this plan with \
+     the same inputs, so this is that run's outcome. Pass new_run: true to start a separate run.";
 
 /// Fingerprint of an `execute_plan` call that starts a new run, so an
 /// identical retry joins the run still in flight (see [`await_detached_as`]).
@@ -1756,6 +1785,7 @@ async fn resume_run(state: &McpState, args: ResumeRunArgs) -> anyhow::Result<Val
         execution,
     )
     .await
+    .map(|detached| detached.outcome)
 }
 
 /// Makes a run this server executes stoppable through `abort_run` once the
@@ -1983,14 +2013,16 @@ fn tools() -> Vec<Value> {
             "execute_plan",
             "Execute a plan. Human steps return elicitation_required unless human_responses supplies answers. \
              The run keeps going if this call times out: an identical retry while it is still running \
-             joins it instead of starting a second run, and list_runs or inspect_run show its outcome.",
+             joins it (the result then has joined_existing_run: true) instead of starting a second run, \
+             and list_runs or inspect_run show its outcome. Pass new_run: true to run it again on purpose.",
             json!({
                 "type":"object",
                 "properties": {
                     "plan_ref": {"type":"string"},
                     "run_id": {"type":"string", "description":"Run id returned by elicitation_required; resumes without repeating completed steps"},
                     "inputs": {"type":"object", "description":"Values matching the plan's declared inputs", "additionalProperties": true},
-                    "human_responses": {"type":"object", "additionalProperties": true}
+                    "human_responses": {"type":"object", "additionalProperties": true},
+                    "new_run": {"type":"boolean", "description":"Start a separate run even if an identical call is still running this plan with the same inputs (default false: join it)"}
                 },
                 "required":["plan_ref"],
                 "additionalProperties": false
@@ -2245,6 +2277,7 @@ mod tests {
                 run_id: Some(run.id.clone()),
                 inputs: None,
                 human_responses: Default::default(),
+                new_run: false,
             },
         )
         .await
@@ -2273,6 +2306,7 @@ mod tests {
                     run_id: Some(run.id.clone()),
                     inputs: None,
                     human_responses: Default::default(),
+                    new_run: false,
                 },
             )
             .await
@@ -2313,6 +2347,7 @@ mod tests {
                 run_id: None,
                 inputs: None,
                 human_responses: Default::default(),
+                new_run: false,
             },
         )
         .await
@@ -2329,6 +2364,7 @@ mod tests {
                 run_id: Some(run_id.clone()),
                 inputs: None,
                 human_responses: HashMap::from([("echo".to_owned(), json!("done"))]),
+                new_run: false,
             },
         )
         .await
@@ -2355,6 +2391,7 @@ mod tests {
                 run_id: None,
                 inputs: None,
                 human_responses: Default::default(),
+                new_run: false,
             },
         );
         let client_timeout = std::time::Duration::from_millis(300);
@@ -2395,6 +2432,7 @@ mod tests {
             run_id: None,
             inputs: None,
             human_responses: Default::default(),
+            new_run: false,
         };
 
         let client_timeout = std::time::Duration::from_millis(300);
@@ -2409,6 +2447,36 @@ mod tests {
         assert_eq!(runs.len(), 1, "the retry started a second run");
         assert_eq!(retried["run"]["id"], runs[0].id.as_str());
         assert_eq!(retried["run"]["status"], "succeeded");
+        assert_eq!(retried["joined_existing_run"], true);
+    }
+
+    /// A caller that wants a second run of the same plan and inputs says so
+    /// with `new_run`, and gets its own run instead of the one in flight.
+    #[tokio::test]
+    async fn execute_plan_with_new_run_starts_a_separate_run() {
+        let (_tmp, state) = test_state();
+        let storage = storage(&state).unwrap();
+        let plan = bash_plan("sleep 1; printf '{\"ok\":true}'");
+        storage.plans().save(&plan).unwrap();
+        let call = |new_run| ExecuteArgs {
+            plan_ref: plan.metadata.id.clone(),
+            run_id: None,
+            inputs: None,
+            human_responses: Default::default(),
+            new_run,
+        };
+
+        let client_timeout = std::time::Duration::from_millis(300);
+        assert!(
+            tokio::time::timeout(client_timeout, execute_plan(&state, call(false)))
+                .await
+                .is_err()
+        );
+        let second = execute_plan(&state, call(true)).await.unwrap();
+
+        assert_eq!(storage.runs().list().unwrap().len(), 2);
+        assert_eq!(second["run"]["status"], "succeeded");
+        assert!(second.get("joined_existing_run").is_none());
     }
 
     /// [`echo_plan`] with its single step replaced by a bash CODE_CALL.
@@ -2454,6 +2522,7 @@ mod tests {
                     run_id: None,
                     inputs: None,
                     human_responses: Default::default(),
+                    new_run: false,
                 },
             )
             .await
