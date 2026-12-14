@@ -21,6 +21,7 @@ pub mod engine;
 mod inspector;
 pub mod mcp_server;
 pub mod mutation;
+pub mod run_aborts;
 pub mod schedule_store;
 pub mod scheduler_lock;
 pub mod single_instance;
@@ -92,8 +93,14 @@ pub struct HeadlessHandles {
 /// records its run in history without a chat transcript).
 pub fn run_headless(paths: DataPaths, settings: engine::AppSettings) -> HeadlessHandles {
     let activities = ActivityRegistry::default();
-    let mcp_status =
-        mcp_server::spawn_with_activities(paths.clone(), settings.mcp_port, activities);
+    // Headless mode has no desktop Abort, so nothing else shares the MCP
+    // server's run abort signals.
+    let mcp_status = mcp_server::spawn_with_activities(
+        paths.clone(),
+        settings.mcp_port,
+        activities,
+        run_aborts::RunAborts::default(),
+    );
     let (scheduler, events) = engine::start_scheduler_headless(paths.clone());
     if let Some(events) = events {
         spawn_headless_chat_writer(
@@ -509,10 +516,19 @@ impl InxmApp {
             std::sync::Arc::new(move || ctx.request_repaint())
         };
         let activities = ActivityRegistry::new(Some(activity_repaint));
-        let mcp_status_rx =
-            mcp_server::spawn_with_activities(paths.clone(), settings.mcp_port, activities.clone());
-        let (engine, events) =
-            engine::spawn_with_activities(cc.egui_ctx.clone(), paths.clone(), activities.clone());
+        let mcp_runs = run_aborts::RunAborts::default();
+        let mcp_status_rx = mcp_server::spawn_with_activities(
+            paths.clone(),
+            settings.mcp_port,
+            activities.clone(),
+            mcp_runs.clone(),
+        );
+        let (engine, events) = engine::spawn_with_activities(
+            cc.egui_ctx.clone(),
+            paths.clone(),
+            activities.clone(),
+            mcp_runs,
+        );
         engine.send(EngineCommand::Bootstrap);
         if settings.check_updates_on_startup {
             engine.send(EngineCommand::CheckForUpdates { manual: false });
